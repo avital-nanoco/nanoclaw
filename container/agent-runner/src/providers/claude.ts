@@ -7,6 +7,7 @@ import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/connection.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
+import { shimCwd } from './cwd-shim.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -21,6 +22,49 @@ function log(msg: string): void {
   console.error(`[claude-provider] ${msg}`);
 }
 
+export interface SdkRateLimitInfo {
+  status?: string;
+  resetsAt?: number;
+  rateLimitType?: string;
+  utilization?: number;
+  errorCode?: string;
+  overageDisabledReason?: string;
+}
+
+/**
+ * Map an SDK `rate_limit_event` to a provider event — or to NOTHING.
+ *
+ * The SDK emits this "when rate limit info changes": it is TELEMETRY, and
+ * `status` is usually 'allowed' (here's your remaining headroom). We used to
+ * treat every one as a terminal quota error: on a stock install that logged a
+ * spurious "Rate limit (retryable: false, quota)" on perfectly healthy turns
+ * (#3016), and any consumer acting on the classification aborted those turns
+ * outright. **Only 'rejected' is an actual block.**
+ *
+ * When it IS rejected the SDK tells us WHY, so we distinguish properly instead
+ * of guessing: `errorCode: 'credits_required'` / `overageDisabledReason:
+ * 'out_of_credits'` means genuinely out of credits (billing); anything else is a
+ * transient window limit that resets (`resetsAt`, `rateLimitType`).
+ *
+ * Returns null when the event is informational (do not disturb the turn).
+ */
+export function classifyRateLimitEvent(
+  info: SdkRateLimitInfo | undefined,
+): { message: string; classification: 'rate_limit' | 'quota' } | null {
+  if (info?.status !== 'rejected') return null;
+  const outOfCredits = info.errorCode === 'credits_required' || info.overageDisabledReason === 'out_of_credits';
+  let detail = '';
+  if (typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt)) {
+    const ms = info.resetsAt < 1e12 ? info.resetsAt * 1000 : info.resetsAt;
+    detail = ` (resets ${new Date(ms).toISOString()})`;
+  }
+  const window = info.rateLimitType ? ` [${info.rateLimitType}]` : '';
+  return {
+    message: `${outOfCredits ? 'Out of credits' : 'Rate limit'}${window}${detail}`,
+    classification: outOfCredits ? 'quota' : 'rate_limit',
+  };
+}
+
 // Deferred SDK builtins that either sidestep nanoclaw's own scheduling or
 // don't fit our async message-passing model (they're designed for Claude
 // Code's interactive UI and would hang here).
@@ -30,18 +74,25 @@ function log(msg: string): void {
 // - AskUserQuestion: SDK returns a placeholder instead of blocking on a
 //   real answer — we have mcp__nanoclaw__ask_user_question that persists
 //   the question and blocks on the real reply.
+// - SendMessage: addresses Claude Code's own in-session subagents, which are
+//   unrelated to NanoClaw agent groups — but the name reads as the obvious
+//   way to message another agent, so an agent that just called
+//   mcp__nanoclaw__create_agent reaches for it and gets "No agent named 'x'
+//   is currently addressable". mcp__nanoclaw__send_message is the real
+//   agent-to-agent path (it resolves the destination map in inbound.db).
 // - EnterPlanMode / ExitPlanMode / EnterWorktree / ExitWorktree: Claude
 //   Code UI affordances; in a headless container they'd appear stuck.
 // - DesignSync: desktop design-tool integration — nothing to sync with in a
 //   headless container (~9.3KB/turn schema).
 // - ReportFindings: code-review-reporting UI affordance with no headless
 //   host surface to receive it (~1.9KB/turn schema).
-const SDK_DISALLOWED_TOOLS = [
+export const SDK_DISALLOWED_TOOLS = [
   'CronCreate',
   'CronDelete',
   'CronList',
   'ScheduleWakeup',
   'AskUserQuestion',
+  'SendMessage',
   'EnterPlanMode',
   'ExitPlanMode',
   'EnterWorktree',
@@ -55,7 +106,7 @@ const SDK_DISALLOWED_TOOLS = [
 // added via `add_mcp_server` (or wired in container.json directly) is
 // reachable to the agent — without this, the SDK's allowedTools filter
 // silently drops every MCP namespace not listed here.
-const TOOL_ALLOWLIST = [
+export const TOOL_ALLOWLIST = [
   'Bash',
   'Read',
   'Write',
@@ -69,7 +120,6 @@ const TOOL_ALLOWLIST = [
   'TaskStop',
   'TeamCreate',
   'TeamDelete',
-  'SendMessage',
   'TodoWrite',
   'ToolSearch',
   'Skill',
@@ -412,6 +462,21 @@ const STALE_SESSION_RE = /no conversation found|ENOENT.*\.jsonl|session.*not fou
 
 export class ClaudeProvider implements AgentProvider {
   readonly supportsNativeSlashCommands = true;
+  /**
+   * Static capability, not runtime state: this provider yields a `text`
+   * event for every assistant message that carries non-empty text (see the
+   * assistant-message branch in query() — one event per message, text blocks
+   * joined). The SDK's result text repeats the final assistant message's
+   * text, so the final result is expected to repeat an already-streamed
+   * segment. NOTE this containment is an SDK premise, not something this
+   * provider enforces: the result event's text is taken verbatim from the
+   * SDK's own `result` / `errors[]` fields, which the provider cannot prove
+   * equal to streamed content. The poll-loop keys its one-door mid-turn
+   * delivery on this flag; the result door never delivers content — if the
+   * streaming door missed everything (premise violation), the poll-loop
+   * fires the wrap-nudge so the model re-sends through the mid-turn door.
+   */
+  readonly emitsMidTurnText = true;
 
   private assistantName?: string;
   private mcpServers: Record<string, McpServerConfig>;
@@ -423,7 +488,9 @@ export class ClaudeProvider implements AgentProvider {
 
   constructor(options: ProviderOptions = {}) {
     this.assistantName = options.assistantName;
-    this.mcpServers = options.mcpServers ?? {};
+    this.mcpServers = Object.fromEntries(
+      Object.entries(options.mcpServers ?? {}).map(([name, server]) => [name, shimCwd(server)]),
+    );
     this.additionalDirectories = options.additionalDirectories;
     this.model = options.model;
     this.effort = options.effort;
@@ -528,6 +595,32 @@ export class ClaudeProvider implements AgentProvider {
 
         if (message.type === 'system' && message.subtype === 'init') {
           yield { type: 'init', continuation: message.session_id };
+        } else if (message.type === 'assistant') {
+          // Surface each assistant message's text as it streams in. The final
+          // `result` event only carries the LAST assistant text — a wrapped
+          // <message> block composed between tool calls would otherwise be
+          // invisible to the poll-loop and silently lost.
+          //
+          // ONE text event per assistant message, joining its text blocks in
+          // content order ('' separator — the blocks are adjacent output).
+          // Emitting per-BLOCK events would hand the poll-loop's block parser
+          // fragments: a <message> block (or an <internal> span) spanning two
+          // text blocks of the same assistant message would look unterminated
+          // in each event, while the turn's result text — which reports the
+          // final message's text as a whole — could still contain it complete.
+          // Joining pins the containment premise at the granularity the
+          // result reports. Blocks split across ASSISTANT MESSAGES (a tool
+          // call between them) remain unparseable mid-turn by design; the
+          // poll-loop's midTurnSent===0 fallback and wrap-nudge cover that.
+          const content = (message as { message?: { content?: Array<{ type?: string; text?: string }> } }).message
+            ?.content;
+          if (Array.isArray(content)) {
+            const text = content
+              .filter((block) => block.type === 'text' && block.text)
+              .map((block) => block.text)
+              .join('');
+            if (text) yield { type: 'text', text };
+          }
         } else if (message.type === 'result') {
           // `result` text exists only on subtype:"success"; error subtypes
           // (e.g. a non-retryable 403 billing_error) carry their message in
@@ -539,11 +632,42 @@ export class ClaudeProvider implements AgentProvider {
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'api_retry') {
           yield { type: 'error', message: 'API retry', retryable: true };
         } else if (message.type === 'rate_limit_event') {
-          yield { type: 'error', message: 'Rate limit', retryable: false, classification: 'quota' };
+          // The SDK emits this "when rate limit info CHANGES" — it is telemetry,
+          // not necessarily an error. `rate_limit_info.status` is usually
+          // 'allowed' (here's your remaining headroom). Treating every one of
+          // these as a terminal quota error logged a spurious rate-limit line
+          // on healthy turns (#3016) — and aborted them outright wherever the
+          // classification is acted on. ONLY 'rejected' is an actual block.
+          //
+          // When it IS rejected the SDK tells us WHY, so we can finally
+          // distinguish the two cases properly instead of guessing:
+          //   errorCode 'credits_required' / overageDisabledReason
+          //   'out_of_credits'  → genuinely out of credits (billing)
+          //   otherwise         → a transient window limit that resets.
+          const info = (message as { rate_limit_info?: SdkRateLimitInfo }).rate_limit_info;
+          const blocked = classifyRateLimitEvent(info);
+          if (!blocked) {
+            // Informational ('allowed' / 'allowed_warning') — never kill the turn.
+            if (info?.status === 'allowed_warning') {
+              log(
+                `rate-limit warning: ${info.rateLimitType ?? 'window'} at ${
+                  info.utilization != null ? `${Math.round(info.utilization * 100)}%` : 'high'
+                } utilization`,
+              );
+            }
+          } else {
+            yield { type: 'error', message: blocked.message, retryable: false, classification: blocked.classification };
+          }
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'compact_boundary') {
           const meta = (message as { compact_metadata?: { pre_tokens?: number } }).compact_metadata;
           const detail = meta?.pre_tokens ? ` (${meta.pre_tokens.toLocaleString()} tokens compacted)` : '';
-          yield { type: 'result', text: `Context compacted${detail}.` };
+          // Not a `result`: the poll loop treats result text as the agent's turn
+          // output — a synthetic "Context compacted." result has no <message>
+          // block, so it triggers the "response was not delivered — please
+          // re-send" nudge and the agent duplicates its previous message.
+          // Compaction is bookkeeping: log it, count it as activity only.
+          log(`Context compacted${detail}.`);
+          yield { type: 'activity' };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
           const tn = message as { summary?: string };
           yield { type: 'progress', message: tn.summary || 'Task notification' };
